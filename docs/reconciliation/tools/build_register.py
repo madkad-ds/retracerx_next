@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Write the readable register from the batch files (JSON Lines).
+
+Reads   docs/reconciliation/batches/<record>.jsonl
+Writes  docs/reconciliation/REGISTER.md            -- overview, short lists, one table per record
+        docs/reconciliation/register/<record>.md   -- every row of that record in full
+
+Both outputs are generated: change a row in its batch file and run this again.
+The rules for the fields are in docs/reconciliation/CONVENTIONS.md. Two optional fields are
+shown when a row has them: "see_also" (list of row ids) and "recheck" (a note from the
+re-verification of that row).
+
+usage (from anywhere):  python3 -I docs/reconciliation/tools/build_register.py [--out DIR]
+"""
+import json
+import re
+import sys
+from collections import Counter
+from datetime import date
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+HERE = ROOT / "docs" / "reconciliation"
+BATCHES = HERE / "batches"
+LEFT_OUT = HERE / "recheck" / "left_out.json"   # index labels left out on purpose, with the reason
+M12 = ROOT / "docs" / "walkthrough" / "M12-register-and-extensions.md"
+
+RECORDS = [                                 # record, what the chat did
+    ("A0", "machine and environment set-up"),
+    ("A1", "download and pin the graph, count it, choose the variant"),
+    ("A1x", "corrections merged into the Phase A guide"),
+    ("A2", "one fixed table layout; pin the two outside sources; freeze the join keys"),
+    ("A3", "load the graph into the graph database"),
+    ("A4", "the list of candidate drugs"),
+    ("A5", "the answer list from repoDB, and how much of it the graph already holds"),
+    ("A6", "identifier translation tables and the rules for merging duplicate nodes"),
+    ("A7", "answer-revealing edges, the held-out test pairs, the reload without them"),
+    ("A8", "training facts for the embedding model; which drugs can reach a disease"),
+    ("A8x", "A8's results appended to the Phase A status document"),
+    ("B", "retrieval: name linking, path search, ranking, the tool interface, its evaluation"),
+    ("C", "the grounded agent, its verifier, faithfulness, baselines, calibration"),
+    ("D", "the embedding baseline, the scoring harness, the final statistics"),
+    ("E", "deployment, the demo, the report"),
+]
+MARK = {"status": "⚠", "chat": "💬", "new": "🔴"}
+VERDICT_ORDER = ["confirmed", "contradicted", "cannot_check", "resolved", "fixed_in_repo", "deliberate"]
+KIND_WORDS = {"trap": "trap", "doc_error": "document error", "missing_piece": "missing piece",
+              "hand_step": "hand step", "not_reproducible": "not reproducible",
+              "open_question": "open question"}
+VERDICT_WORDS = {"confirmed": "confirmed", "fixed_in_repo": "fixed in the repository",
+                 "contradicted": "contradicted", "resolved": "resolved",
+                 "cannot_check": "cannot be checked here", "deliberate": "deliberate"}
+OPEN = {"confirmed", "contradicted", "cannot_check"}     # verdicts that leave something to do
+THREADS = [f"T{i}" for i in range(1, 35)]                # index Part 5: threads across records
+AMENDMENTS = [f"AM{i}" for i in range(1, 8)]             # index Part 7: amendments
+
+
+def load():
+    rows = []
+    for rec, _ in RECORDS:
+        fp = BATCHES / f"{rec}.jsonl"
+        if fp.exists():
+            rows += [json.loads(l) for l in fp.read_text(encoding="utf-8").splitlines() if l.strip()]
+    known = {r for r, _ in RECORDS}
+    stray = sorted(p.name for p in BATCHES.glob("*.jsonl") if p.stem not in known)
+    return rows, stray
+
+
+def cell(s) -> str:
+    return re.sub(r"\s+", " ", str(s)).replace("|", "\\|").strip()
+
+
+def anchor(rid: str) -> str:
+    return rid.lower()
+
+
+def row_link(rid: str, here_rec=None, from_detail=False) -> str:
+    rec = rid.split("-")[1]
+    if from_detail:
+        return f"[{rid}](#{anchor(rid)})" if rec == here_rec else f"[{rid}]({rec}.md#{anchor(rid)})"
+    return f"[{rid}](register/{rec}.md#{anchor(rid)})"
+
+
+def m12_titles() -> dict:
+    """Item label -> its bold opening sentence, read from the walkthrough's own register."""
+    out = {}
+    if M12.exists():
+        for line in M12.read_text(encoding="utf-8").splitlines():
+            m = re.match(r"^\| *([ABC]\d{1,2}) *\| *\S+ *\| *\*\*(.+?)\*\*", line)
+            if m:
+                out[m.group(1)] = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", m.group(2)).rstrip(".")
+    return out
+
+
+def m12_items(value: str) -> list:
+    return [] if value.lower().startswith(("module", "none")) else re.findall(r"\b[ABC]\d{1,2}\b", value)
+
+
+def index_labels(row: dict, labels: list) -> list:
+    text = " ; ".join(s for s in row["source_ids"] if "index" in s.lower())
+    return [l for l in labels if re.search(rf"\b{l}\b", text)]
+
+
+def detail_page(rec: str, what: str, rows: list) -> str:
+    up = "../../../"
+    out = [f"# Reconciled register: record {rec}", "",
+           f"Chat record {rec}: {what}. {len(rows)} rows. Generated by "
+           "`tools/build_register.py` from `batches/" + rec + ".jsonl`; do not edit by hand. "
+           "The overview and the meaning of each word are in [REGISTER.md](../REGISTER.md).", ""]
+    for r in rows:
+        out += [f'<a id="{anchor(r["id"])}"></a>', "",
+                f"## {r['id']} {MARK[r['mark']]} {r['title']}", "",
+                f"- **Kind and verdict:** {KIND_WORDS[r['kind']]}; {VERDICT_WORDS[r['verdict']]}. "
+                f"Step {r['step']}.",
+                f"- **The chat records say:** {r['chat_says']}",
+                f"- **The repository shows:** {r['repo_shows']}",
+                f"- **Would fixing it change a reported figure?** {r['changes_results_if_fixed']}. "
+                f"**Would it stop or mislead a re-run?** {r['blocks_rerun']}."]
+        if r.get("recheck"):
+            out.append(f"- **Re-check:** {r['recheck']}")
+        if r["scripts"]:
+            out.append("- **Files concerned:** " + ", ".join(f"[{Path(s).name}]({up}{s})" for s in r["scripts"]))
+        out.append("- **Labels in the sources:** " + "; ".join(r["source_ids"]))
+        out.append(f"- **Walkthrough register (module M12):** {r['m12']}")
+        if r.get("see_also"):
+            out.append("- **See also:** " + ", ".join(row_link(i, rec, True) for i in r["see_also"]))
+        ev = []
+        for e in r["repo_evidence"]:
+            if e.get("absent"):
+                ev.append(f"  - `{e['path']}` does not exist")
+            elif e.get("computed"):
+                ev.append(f"  - [{e['path']}]({up}{e['path']}): {e['computed']}")
+            elif "line" in e:
+                ev.append(f"  - [{e['path']}:{e['line']}]({up}{e['path']}#L{e['line']}): `{cell(e['snippet']).replace('`', '')}`")
+            else:
+                ev.append(f"  - [{e['path']}]({up}{e['path']})")
+        for e in r["record_evidence"]:
+            ev.append(f"  - record file `{e['file']}`: \"{cell(e['quote'])}\"")
+        if ev:
+            out += ["- **Evidence** (re-found by `tools/check_rows.py`):"] + ev
+        out.append("")
+    return "\n".join(out)
+
+
+def short_list(rows: list) -> list:
+    return [f"- {row_link(r['id'])} {MARK[r['mark']]} {r['title']} "
+            f"({KIND_WORDS[r['kind']]}; {VERDICT_WORDS[r['verdict']]})" for r in rows] or ["- none"]
+
+
+def overview(rows: list, stray: list) -> str:
+    by_rec = {rec: [r for r in rows if r["record"] == rec] for rec, _ in RECORDS}
+    out = ["# Reconciled register of discrepancies and traps: ReTraceRx, first iteration", "",
+           f"Generated on {date.today().strftime('%-d %B %Y')} by `tools/build_register.py` from the files in "
+           "`batches/`. Do not edit by hand; change a row in its batch file and run the script again.", "",
+           "## What this is", "",
+           "The first iteration of ReTraceRx was built in fifteen chat sessions with a language model. "
+           "Those chats were later written up as **chat records** (88 files in `chat_docs/chat_docs/`) by "
+           "someone who never had the repository. The **walkthrough** (`docs/walkthrough/`) was written "
+           "from the repository by someone who never had the chats. This register puts the two side by "
+           "side with the code and the stored data. Each **row** is one thing a person re-running or "
+           "changing the project needs to know: what the chat records say, what the repository shows, and "
+           "whether the two agree.", "",
+           "The rules for making a row are in [CONVENTIONS.md](CONVENTIONS.md). Every row carries "
+           "evidence that a script can find again: a quoted line of a repository file, and a quoted "
+           "phrase of a chat record. `tools/check_rows.py` re-finds all of it.", "",
+           "## Words used in the tables", "",
+           "**Where the item was first written down**", "",
+           "| sign | meaning |", "|---|---|",
+           "| ⚠ | the project's own status documents (`docs/status/`) already record it |",
+           "| 💬 | first written down by the chat records |",
+           "| 🔴 | found during this reconciliation, in the code or the stored files |", "",
+           "**Kind**", "",
+           "| kind | meaning |", "|---|---|",
+           "| trap | something that goes wrong quietly, or surprises the person who runs or edits it |",
+           "| document error | a document states something the evidence does not support |",
+           "| missing piece | a file, script or record that should exist and does not |",
+           "| hand step | done by hand or by a one-off command; no script does it |",
+           "| not reproducible | a re-run will not give the same result |",
+           "| open question | unsettled, and the evidence here cannot settle it |", "",
+           "**Verdict**", "",
+           "| verdict | meaning |", "|---|---|",
+           "| confirmed | the repository still has the problem the records describe |",
+           "| contradicted | the repository or the stored data disagrees with the records |",
+           "| cannot be checked here | settling it needs the graph database, the graphics card or the original machine |",
+           "| resolved | an open question that the stored files answer |",
+           "| fixed in the repository | the repository copy already has the fix the chat describes |",
+           "| deliberate | an absence the project's author has said is intended |", "",
+           "## Counts", "",
+           "| record | what the chat did | rows | " + " | ".join(VERDICT_WORDS[v] for v in VERDICT_ORDER) + " |",
+           "|---|---|---|" + "---|" * len(VERDICT_ORDER)]
+    for rec, what in RECORDS:
+        c = Counter(r["verdict"] for r in by_rec[rec])
+        n = len(by_rec[rec])
+        name = f"[{rec}](register/{rec}.md)" if n else rec
+        out.append(f"| {name} | {what} | {n if n else 'not yet done'} | "
+                   + " | ".join(str(c[v]) if c[v] else "" for v in VERDICT_ORDER) + " |")
+    c = Counter(r["verdict"] for r in rows)
+    out.append(f"| **all** | | **{len(rows)}** | " + " | ".join(f"**{c[v]}**" for v in VERDICT_ORDER) + " |")
+    marks = Counter(r["mark"] for r in rows)
+    out += ["", f"By first written source: ⚠ {marks['status']}, 💬 {marks['chat']}, 🔴 {marks['new']}.", ""]
+    looked = [r for r in rows if r.get("recheck")]
+    if looked:
+        corr = sum(1 for r in looked if ": holds, with a correction." in r["recheck"])
+        out += [f"**Second look.** {len(looked)} rows were examined a second time by a session that had not "
+                "written them, with the instruction to try to show the row wrong (see "
+                "[VERIFY_BRIEF.md](VERIFY_BRIEF.md)): every row marked contradicted or 🔴, every row whose "
+                "fix would change a reported figure, and a random sample of the rest. "
+                f"{len(looked) - corr} held as written and {corr} held with a correction, which has been "
+                "made; none failed. Each of these rows shows a line \"Re-check\" in its record's page. "
+                "The other rows have had their quotations re-found by script and nothing more.", ""]
+    if stray:
+        out += ["Batch files not read because their name is not a record: " + ", ".join(stray) + ".", ""]
+
+    out += ["## Rows that would stop or mislead a re-run", "",
+            "Still open (confirmed, contradicted, or not checkable here), and marked as stopping or "
+            "silently misleading a person who re-runs from a fresh copy.", ""]
+    out += short_list([r for r in rows if r["blocks_rerun"] == "yes" and r["verdict"] in OPEN])
+    out += ["", "## Rows whose fix would change a reported figure", "",
+            "Still open, and marked as changing at least one reported number if fixed. Under the "
+            "project's ordering rule these wait until a full replication of the first iteration matches.", ""]
+    out += short_list([r for r in rows if r["changes_results_if_fixed"] == "yes" and r["verdict"] in OPEN])
+    out += ["", "## Rows where the repository contradicts the chat records", ""]
+    out += short_list([r for r in rows if r["verdict"] == "contradicted"])
+    out += ["", "## Rows found during this reconciliation", ""]
+    out += short_list([r for r in rows if r["mark"] == "new"])
+
+    out += ["", "## All rows, by record", ""]
+    for rec, what in RECORDS:
+        if not by_rec[rec]:
+            continue
+        out += [f"### {rec}: {what}", "",
+                "| row | | step | item | kind | verdict | changes figures | stops a re-run | M12 |",
+                "|---|---|---|---|---|---|---|---|---|"]
+        for r in by_rec[rec]:
+            out.append(f"| {row_link(r['id'])} | {MARK[r['mark']]} | {cell(r['step'])} | {cell(r['title'])} | "
+                       f"{KIND_WORDS[r['kind']]} | {VERDICT_WORDS[r['verdict']]} | "
+                       f"{r['changes_results_if_fixed']} | {r['blocks_rerun']} | {cell(r['m12'])} |")
+        out.append("")
+
+    titles = m12_titles()
+    hit = {}
+    for r in rows:
+        for item in m12_items(r["m12"]):
+            hit.setdefault(item, []).append(r["id"])
+    out += ["## Coverage: the walkthrough's own register (module M12)", "",
+            "Each item of the walkthrough's register, with the rows here that match it. An item with no "
+            "row was found from the code alone and the chat records do not speak of it.", "",
+            "| M12 item | what it says | rows here |", "|---|---|---|"]
+    for item in titles:
+        out.append(f"| {item} | {cell(titles[item])} | "
+                   + (", ".join(row_link(i) for i in hit.get(item, [])) or "walkthrough only") + " |")
+    unknown = sorted(set(hit) - set(titles))
+    if unknown:
+        out += ["", "Rows cite M12 items that module M12 does not have: " + ", ".join(unknown) + "."]
+    out += ["", f"Rows with no match in the walkthrough: {sum(1 for r in rows if r['m12'].lower().startswith('none'))} "
+            f"of {len(rows)}.", ""]
+
+    out += ["## Coverage: the index of the chat records", "",
+            "The index lists 34 threads that run across records (its Part 5) and 7 amendments (its "
+            "Part 7). A label marked \"left out\" was looked at and gives no row, for the reason shown; a label with \"no row\" has not been taken up.", "",
+            "| label | rows here |", "|---|---|"]
+    left_out = json.loads(LEFT_OUT.read_text(encoding="utf-8")) if LEFT_OUT.exists() else {}
+    for label in THREADS + AMENDMENTS:
+        ids = [r["id"] for r in rows if label in index_labels(r, [label])]
+        why = left_out.get(label)
+        out.append(f"| {label} | " + (", ".join(row_link(i) for i in ids)
+                                      or (f"left out: {cell(why)}" if why else "no row")) + " |")
+    out.append("")
+    return "\n".join(out)
+
+
+def main():
+    out_dir = HERE
+    if "--out" in sys.argv:
+        out_dir = Path(sys.argv[sys.argv.index("--out") + 1])
+    rows, stray = load()
+    (out_dir / "register").mkdir(parents=True, exist_ok=True)
+    (out_dir / "REGISTER.md").write_text(overview(rows, stray), encoding="utf-8")
+    for rec, what in RECORDS:
+        mine = [r for r in rows if r["record"] == rec]
+        if mine:
+            (out_dir / "register" / f"{rec}.md").write_text(detail_page(rec, what, mine), encoding="utf-8")
+    print(f"{len(rows)} rows -> {out_dir / 'REGISTER.md'} and {out_dir / 'register'}/")
+
+
+if __name__ == "__main__":
+    main()
